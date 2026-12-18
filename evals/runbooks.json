@@ -1,0 +1,10 @@
+[
+ {"title": "0005. Fast scale-out, slow scale-in, cooldown; alert on memory leaks", "heading": "Decision",
+  "excerpt": "RAM breaches alert, never scale (ALERT_MEMORY_PRESSURE, ANOMALY_LOGGED): more replicas of a leaking service just leak in parallel; the right action is a restart. Memory leak: restart the service and capture a heap profile."},
+ {"title": "0005. Fast scale-out, slow scale-in, cooldown; alert on memory leaks", "heading": "Decision",
+  "excerpt": "Asymmetric scaling: scale out by +3 at once (capped at 10); scale in by -1, only after 180 s with no breach (floor 2). A forecast counts only if it is rising and projected past its threshold (CPU 85 %, RPS about 901 = 85 % of the rated 1,060, RAM 90 %). Each service has a 90 s cooldown between alerts."},
+ {"title": "0005. Fast scale-out, slow scale-in, cooldown; alert on memory leaks", "heading": "Decision",
+  "excerpt": "Human override: with auto-scaling off, a breach is recorded as PENDING_MANUAL_APPROVAL and nothing changes."},
+ {"title": "0003. Windowed linear regression, with R2 as the confidence gate", "heading": "Consequences",
+  "excerpt": "The forecast extrapolates a 60 s window 15 minutes ahead, so short traffic spikes produce extreme projections; low R2 confidence means the trend is unreliable and no action is taken."}
+]
