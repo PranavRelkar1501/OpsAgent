@@ -1,0 +1,4 @@
+# Runtime dependencies of the OpsAgent image. Lock with scripts/lock.sh.
+mcp
+httpx
+pydantic-settings

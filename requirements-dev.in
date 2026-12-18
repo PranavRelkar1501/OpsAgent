@@ -1,0 +1,8 @@
+# Development and CI: the runtime lock plus test, eval and lint tools.
+-c requirements.txt
+-r requirements.in
+pytest
+pytest-asyncio
+ruff
+mypy
+pre-commit
