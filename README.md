@@ -56,6 +56,22 @@ PYTHONPATH=src .venv/bin/python -m opsagent.cli investigate \
 PYTHONPATH=src .venv/bin/python -m opsagent.cli investigate "order-api CPU alert" --service order-api
 ```
 
+## Approve a proposal
+
+Nothing the agent proposes runs until a person approves it
+([ADR 0005](docs/adr/0005-approve-command.md)):
+
+```bash
+PYTHONPATH=src .venv/bin/python -m opsagent.cli approve runs/<trace>.json     # list proposals
+PYTHONPATH=src .venv/bin/python -m opsagent.cli approve runs/<trace>.json 1   # type the service to confirm
+```
+
+The auto-scaling switch is applied through AegisScale's API and read back;
+`scale_out` and `restart_service` are recorded and the `kubectl` command is
+printed, because the autoscaler owns replica counts. A proposal older than
+30 min is refused, none can be applied twice, and every decision is
+recorded with who approved it in `runs/approvals.jsonl`.
+
 The `aegis-ops` server also works on its own in any MCP client (Claude Desktop,
 Claude Code, an IDE): `python -m opsagent.tools.server`, with
 `OPSAGENT_AEGIS_URL` and `OPSAGENT_AEGIS_API_KEY` set.
@@ -64,7 +80,7 @@ Claude Code, an IDE): `python -m opsagent.tools.server`, with
 
 Decisions, with the options considered, are in [docs/adr](docs/adr/README.md):
 tools over MCP, a hand-written loop with budgets, read-only tools with human
-approval, server-side summaries and replay evals.
+approval, server-side summaries and replay evals, and the approve command.
 
 ## Develop
 
@@ -80,5 +96,5 @@ CI: lint and types, tests, scenario replay, and a Docker image check
 
 ## Limitations
 
-Three scenarios is a small eval set. No `approve` command yet, so proposals
-are applied by hand. Gemini's free tier has small, changing quotas.
+Three scenarios is a small eval set. Approvals are recorded in a local file (one
+operator; a team needs a shared store). Gemini's free tier has small, changing quotas.
