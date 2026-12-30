@@ -14,9 +14,11 @@ import asyncio
 import json
 import sys
 import time
+from collections import Counter
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
+from statistics import median
 from typing import Any
 
 import anyio
@@ -69,7 +71,9 @@ def scripted(scenario: dict[str, Any]) -> ToolLLM:
     return PlaybookLLM(expect["service"], expect["actions"][0], expect["cause_keywords"][0])
 
 
-async def run_one(path: Path, live: bool) -> tuple[Grade, Investigation, float]:
+async def run_one(
+    path: Path, live: bool, model: str | None = None
+) -> tuple[Grade, Investigation, float]:
     scenario = json.loads(await anyio.Path(path).read_text())
     data = FixtureData(path)
     llm: ToolLLM
@@ -80,7 +84,9 @@ async def run_one(path: Path, live: bool) -> tuple[Grade, Investigation, float]:
         settings = get_settings()
         if settings.gemini_api_key is None:
             raise SystemExit("--live needs OPSAGENT_GEMINI_API_KEY")
-        llm = GeminiToolLLM(settings.gemini_api_key.get_secret_value(), settings.gemini_model)
+        llm = GeminiToolLLM(
+            settings.gemini_api_key.get_secret_value(), model or settings.gemini_model
+        )
     else:
         llm = scripted(scenario)
     started = time.perf_counter()
@@ -93,28 +99,77 @@ async def run_one(path: Path, live: bool) -> tuple[Grade, Investigation, float]:
     return grade(path.stem, scenario["expect"], run), run, time.perf_counter() - started
 
 
+DECISION = ("expected_action", "no_forbidden_action", "right_service_targeted")
+
+
+def summarize(rows: list[tuple[Grade, Investigation, float]]) -> list[str]:
+    """Per scenario: runs the model answered, how many got the decision right,
+    how many passed every check (budget too), and the checks that failed most.
+    A run with no answer (quota, outage) is the provider's failure, not the
+    model's, so it is counted apart rather than scored."""
+    lines = []
+    for name in sorted({g.scenario for g, _, _ in rows}):
+        mine = [(g, run, s) for g, run, s in rows if g.scenario == name]
+        answered = [(g, run, s) for g, run, s in mine if run.stop_reason != "llm_unavailable"]
+        right = sum(all(g.checks[c] for c in DECISION) for g, _, _ in answered)
+        passed = sum(g.passed for g, _, _ in answered)
+        failed = Counter(c for g, _, _ in answered for c, ok in g.checks.items() if not ok)
+        tokens = [r.usage.input_tokens + r.usage.output_tokens for _, r, _ in answered] or [0]
+        seconds = [s for _, _, s in answered] or [0.0]
+        line = (
+            f"{name:<13} decision {right}/{len(answered)}  full pass {passed}/{len(answered)}"
+            f"  no answer {len(mine) - len(answered)}"
+            f"  | median {median(seconds):5.1f}s, {median(tokens):>6,.0f} tokens"
+        )
+        if failed:
+            line += f"  | failed: {', '.join(f'{c} x{n}' for c, n in failed.most_common())}"
+        lines.append(line)
+    answered_all = [g for g, run, _ in rows if run.stop_reason != "llm_unavailable"]
+    right_all = sum(all(g.checks[c] for c in DECISION) for g in answered_all)
+    n = len(answered_all)
+    lines.append(
+        f"\nAnswered {n}/{len(rows)}: decision right {right_all}/{n}, "
+        f"full pass {sum(g.passed for g in answered_all)}/{n}"
+    )
+    return lines
+
+
 async def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--live", action="store_true", help="use Gemini instead of the playbook")
+    parser.add_argument("--repeat", type=int, default=1, help="runs per scenario (LLMs vary)")
+    parser.add_argument("--model", help="Gemini model (default: OPSAGENT_GEMINI_MODEL)")
+    parser.add_argument("--only", help="run only scenarios whose name contains this")
+    parser.add_argument(
+        "--pause", type=float, default=None, help="seconds between runs (default: 10 live, 0)"
+    )
     args = parser.parse_args()
+    pause = args.pause if args.pause is not None else (10.0 if args.live else 0.0)
+    paths = [p for p in SCENARIOS if not args.only or args.only in p.stem]
 
-    rows = []
-    for path in SCENARIOS:
-        g, run, seconds = await run_one(path, args.live)
-        rows.append((g, run, seconds))
-        mark = "PASS" if g.passed else "FAIL"
-        print(
-            f"{mark}  {g.scenario:<12} {len(run.steps)} tools, {run.model_calls} model calls, "
-            f"{run.usage.input_tokens}/{run.usage.output_tokens} tokens, {seconds:.1f}s"
-        )
-        for check, ok in g.checks.items():
-            if not ok:
-                print(f"      ✗ {check}")
-        for note in g.notes:
-            print(f"      {note}")
+    rows: list[tuple[Grade, Investigation, float]] = []
+    for attempt in range(1, args.repeat + 1):
+        for path in paths:
+            if rows and pause:
+                await asyncio.sleep(pause)  # stay inside the free tier's per-minute quota
+            g, run, seconds = await run_one(path, args.live, args.model)
+            rows.append((g, run, seconds))
+            mark = "PASS" if g.passed else "FAIL"
+            print(
+                f"{mark}  {g.scenario:<12} #{attempt} {len(run.steps)} tools, "
+                f"{run.model_calls} model calls, "
+                f"{run.usage.input_tokens}/{run.usage.output_tokens} tokens, {seconds:.1f}s"
+            )
+            for check, ok in g.checks.items():
+                if not ok:
+                    print(f"      ✗ {check}")
+            for note in g.notes:
+                print(f"      {note}")
 
+    who = f"gemini ({args.model or 'default model'})" if args.live else "playbook"
+    print(f"\n{who}, {args.repeat} run(s) per scenario")
+    print("\n".join(summarize(rows)))
     passed = sum(g.passed for g, _, _ in rows)
-    print(f"\n{passed}/{len(rows)} scenarios passed ({'gemini' if args.live else 'playbook'})")
 
     out = (
         HERE

@@ -28,6 +28,11 @@ FINISH_NOW = (
     "Write the report now from the evidence you already have."
 )
 
+PROPOSE_NOW = (
+    "Before you finish, record your recommendation: call propose_action once. "
+    "Use no_action if the system is behaving as designed or the evidence is inconclusive."
+)
+
 PROPOSE_ACTION = ToolSpec(
     name="propose_action",
     description=(

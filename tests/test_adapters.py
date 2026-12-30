@@ -121,10 +121,116 @@ async def test_gemini_round_trip_keeps_thought_signatures_and_ids() -> None:
 )
 async def test_gemini_failures(response: httpx.Response, error: type[Exception]) -> None:
     llm = GeminiToolLLM(
-        "k", "m", httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response))
+        "k",
+        "m",
+        httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)),
+        sleep=_no_sleep,
     )
     with pytest.raises(error):
         await llm.next_turn("s", [UserText("x")], [], allow_tools=True)
+
+
+async def _no_sleep(_: float) -> None:
+    return None
+
+
+_OK = {"candidates": [{"content": {"role": "model", "parts": [{"text": "done"}]}}]}
+
+
+def _flaky(*failures: httpx.Response | Exception) -> tuple[GeminiToolLLM, list[float]]:
+    """A Gemini that fails with ``failures`` in order, then answers."""
+    queue = list(failures)
+    waits: list[float] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if queue:
+            failure = queue.pop(0)
+            if isinstance(failure, Exception):
+                raise failure
+            return failure
+        return httpx.Response(200, json=_OK)
+
+    async def sleep(seconds: float) -> None:
+        waits.append(seconds)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    return GeminiToolLLM("k", "m", client, sleep=sleep), waits
+
+
+async def test_transient_failures_are_retried() -> None:
+    # The live eval's first false-alarm run died on one 60 s read timeout.
+    llm, waits = _flaky(httpx.ReadTimeout("slow"), httpx.Response(503))
+    result = await llm.next_turn("s", [UserText("x")], [], allow_tools=True)
+    assert result.text == "done"
+    assert len(waits) == 2
+    assert waits[0] < waits[1]  # backoff
+
+
+async def test_retries_are_bounded() -> None:
+    llm, waits = _flaky(*[httpx.Response(503)] * 5)
+    with pytest.raises(LLMUnavailable):
+        await llm.next_turn("s", [UserText("x")], [], allow_tools=True)
+    assert len(waits) == 2  # three attempts in all
+
+
+async def test_rate_limit_honours_retry_after_but_not_a_long_one() -> None:
+    llm, waits = _flaky(httpx.Response(429, headers={"retry-after": "7"}))
+    await llm.next_turn("s", [UserText("x")], [], allow_tools=True)
+    assert waits == [7.0]
+
+    # An hour's wait means the daily quota is gone: fail now, don't hang.
+    llm, waits = _flaky(httpx.Response(429, headers={"retry-after": "3600"}))
+    with pytest.raises(LLMUnavailable, match="quota"):
+        await llm.next_turn("s", [UserText("x")], [], allow_tools=True)
+    assert waits == []
+
+
+async def test_daily_quota_in_the_body_fails_fast() -> None:
+    # What Google really sends for the free tier's daily limit: no header,
+    # the delay in the body. Retrying it only burns time.
+    body = {
+        "error": {
+            "code": 429,
+            "status": "RESOURCE_EXHAUSTED",
+            "details": [
+                {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "68896s"}
+            ],
+        }
+    }
+    llm, waits = _flaky(httpx.Response(429, json=body))
+    with pytest.raises(LLMUnavailable) as err:
+        await llm.next_turn("s", [UserText("x")], [], allow_tools=True)
+    assert err.value.retry_after == 68896
+    assert waits == []
+
+    llm, waits = _flaky(
+        httpx.Response(
+            429, json={**body, "error": {**body["error"], "details": [{"retryDelay": "12s"}]}}
+        )
+    )
+    await llm.next_turn("s", [UserText("x")], [], allow_tools=True)
+    assert waits == [12.0]  # a short one is honoured
+
+
+async def test_our_own_mistakes_are_not_retried() -> None:
+    llm, waits = _flaky(httpx.Response(400, text="bad schema"))
+    with pytest.raises(ValueError, match="bad schema"):
+        await llm.next_turn("s", [UserText("x")], [], allow_tools=True)
+    assert waits == []
+
+
+async def test_only_forces_a_call_to_the_named_tool() -> None:
+    sent: list[dict[str, object]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json=_OK)
+
+    llm = GeminiToolLLM("k", "m", httpx.AsyncClient(transport=httpx.MockTransport(handle)))
+    await llm.next_turn("s", [UserText("x")], [], allow_tools=True, only=["propose_action"])
+    assert sent[0]["toolConfig"] == {
+        "functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["propose_action"]}
+    }
 
 
 def _investigation() -> Investigation:
