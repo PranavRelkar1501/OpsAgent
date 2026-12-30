@@ -2,6 +2,8 @@
 
     python -m opsagent.cli investigate "order-api CPU alert" --service order-api
     python -m opsagent.cli investigate "..." --fixture evals/scenarios/flash-sale.json --no-file
+    python -m opsagent.cli approve runs/<trace>.json        # list its proposals
+    python -m opsagent.cli approve runs/<trace>.json 1      # approve proposal 1
 
 The aegis-ops MCP server is started as a subprocess and spoken to over stdio,
 exactly as Claude Desktop or an IDE would. Every run is saved to runs/ as JSON.
@@ -9,6 +11,7 @@ exactly as Claude Desktop or an IDE would. Every run is saved to runs/ as JSON.
 
 import argparse
 import asyncio
+import getpass
 import json
 from dataclasses import asdict
 from datetime import UTC, datetime
@@ -18,6 +21,16 @@ from opsagent.adapters.cms_sink import OpsCmsSink
 from opsagent.adapters.gemini_tools import GeminiToolLLM
 from opsagent.adapters.mcp_toolbox import connect, stdio_server
 from opsagent.agent import Agent, Limits
+from opsagent.approve import (
+    AegisControls,
+    Decision,
+    Ledger,
+    Refused,
+    SavedProposal,
+    approve,
+    describe,
+    load_proposals,
+)
 from opsagent.domain import Investigation
 from opsagent.settings import Settings, get_settings
 
@@ -78,6 +91,41 @@ async def investigate(args: argparse.Namespace) -> None:
             await sink.aclose()
 
 
+def approve_cmd(args: argparse.Namespace) -> None:
+    proposals = load_proposals(args.trace)
+    now = datetime.now(UTC)
+    if args.number is None:
+        for p in proposals:
+            print(describe(p, now), "\n")
+        print(f"{len(proposals)} proposal(s). Approve one with: opsagent approve {args.trace} <n>")
+        return
+    if not 1 <= args.number <= len(proposals):
+        raise SystemExit(f"no proposal {args.number}: this trace has {len(proposals)}")
+    proposal = proposals[args.number - 1]
+    print(describe(proposal, now))
+    if not args.yes and input(f"Type {proposal.service} to approve: ").strip() != proposal.service:
+        raise SystemExit("not approved")
+
+    try:
+        decision = asyncio.run(apply_one(proposal, args.by))
+    except Refused as exc:
+        raise SystemExit(f"refused: {exc}") from None
+    print(f"{decision.outcome}: {decision.detail}  (recorded, approved by {decision.approved_by})")
+    if decision.outcome == "failed":
+        raise SystemExit(1)
+
+
+async def apply_one(proposal: SavedProposal, approver: str) -> Decision:
+    settings = get_settings()
+    key = settings.aegis_api_key
+    controls = AegisControls(settings.aegis_url, key.get_secret_value()) if key else None
+    try:
+        return await approve(proposal, controls=controls, ledger=Ledger(), approver=approver)
+    finally:
+        if controls is not None:
+            await controls.aclose()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="opsagent")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -86,7 +134,16 @@ def main() -> None:
     inv.add_argument("--service", choices=["auth-service", "payment-gateway", "order-api"])
     inv.add_argument("--fixture", type=Path, help="replay a recorded scenario instead of live APIs")
     inv.add_argument("--no-file", action="store_true", help="don't file the report in OpsCMS")
-    asyncio.run(investigate(parser.parse_args()))
+    app = sub.add_parser("approve", help="apply one proposal from a saved investigation")
+    app.add_argument("trace", type=Path, help="a runs/*.json file from `investigate`")
+    app.add_argument("number", type=int, nargs="?", help="which proposal (omit to list them)")
+    app.add_argument("--by", default=getpass.getuser(), help="who is approving (recorded)")
+    app.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
+    args = parser.parse_args()
+    if args.command == "investigate":
+        asyncio.run(investigate(args))
+    else:
+        approve_cmd(args)
 
 
 if __name__ == "__main__":

@@ -25,8 +25,6 @@ The model can be wrong, and an autoscaler acting on a wrong diagnosis makes
 an incident worse (scaling out a memory leak just leaks in parallel). The
 agent's value is a fast, evidenced diagnosis; the decision stays with a person.
 
-## Not done yet
+## Follow-up
 
-An `opsagent approve` command that applies an approved proposal through the
-one action AegisScale's API supports (`PATCH /controls` to toggle
-auto-scaling), with an audit entry.
+Done in [ADR 0005](0005-approve-command.md): `opsagent approve`.

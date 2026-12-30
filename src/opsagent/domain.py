@@ -1,6 +1,7 @@
 """The agent's vocabulary as plain data. Provider-neutral: no Gemini or MCP types."""
 
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 
@@ -74,6 +75,8 @@ class Proposal:
     action: ActionKind
     service: str
     reason: str
+    # When it was made: `opsagent approve` refuses stale proposals (ADR 0005).
+    proposed_at: datetime = field(default_factory=lambda: datetime.now(UTC), compare=False)
 
 
 StopReason = Literal["completed", "step_limit", "llm_unavailable"]
