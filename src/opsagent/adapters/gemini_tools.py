@@ -8,7 +8,10 @@ Format, from Google's function-calling and thought-signature docs:
 - results go back as `functionResponse` parts in a `user` turn, matched by id.
 """
 
-from collections.abc import Sequence
+import asyncio
+import logging
+import random
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
 import httpx
@@ -16,7 +19,11 @@ import httpx
 from opsagent.domain import Message, ModelTurn, ToolCall, ToolResults, ToolSpec, Usage, UserText
 from opsagent.ports import LLMUnavailable
 
+logger = logging.getLogger(__name__)
+
 _BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+ATTEMPTS = 3  # one call + two retries
+MAX_WAIT_S = 30.0  # a longer retry-after means a daily quota: give up now
 _KEEP = {
     "type",
     "description",
@@ -69,15 +76,77 @@ def _content(message: Message) -> dict[str, Any]:
     return {"role": "model", "parts": model_parts}
 
 
+def _retry_after(response: httpx.Response) -> int | None:
+    """Seconds Google asks us to wait: the Retry-After header, or the
+    RetryInfo detail in the body ("retryDelay": "68896s"), which is where a
+    daily-quota 429 puts it."""
+    header = response.headers.get("retry-after")
+    if header and header.isdigit():
+        return int(header)
+    try:
+        details = response.json()["error"]["details"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    for detail in details:
+        delay = str(detail.get("retryDelay", ""))
+        if delay.endswith("s") and delay[:-1].replace(".", "", 1).isdigit():
+            return round(float(delay[:-1]))
+    return None
+
+
 class GeminiToolLLM:
-    def __init__(self, api_key: str, model: str, client: httpx.AsyncClient | None = None) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        model: str,
+        client: httpx.AsyncClient | None = None,
+        *,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
         self._model = model
-        self._client = client or httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=5.0))
+        # The free tier can take tens of seconds per call: 60 s timed out.
+        self._client = client or httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=5.0))
         self._headers = {"x-goog-api-key": api_key}  # a header, never the URL
+        self._sleep = sleep
 
     async def next_turn(
-        self, system: str, history: Sequence[Message], tools: Sequence[ToolSpec], allow_tools: bool
+        self,
+        system: str,
+        history: Sequence[Message],
+        tools: Sequence[ToolSpec],
+        allow_tools: bool,
+        only: Sequence[str] | None = None,
     ) -> ModelTurn:
+        """One model step. Transient failures (timeout, 5xx, 429) are retried
+        with backoff, ATTEMPTS times in all; then LLMUnavailable. ``only``
+        forces a call to one of the named tools (Gemini's mode ANY)."""
+        for attempt in range(1, ATTEMPTS + 1):
+            try:
+                return await self._once(system, history, tools, allow_tools, only)
+            except LLMUnavailable as err:
+                wait = (
+                    float(err.retry_after)
+                    if err.retry_after is not None
+                    else 2.0**attempt + random.uniform(0, 1)  # noqa: S311 (jitter, not crypto)
+                )
+                if attempt == ATTEMPTS or not err.transient or wait > MAX_WAIT_S:
+                    raise
+                logger.warning("Gemini: %s; retry %d in %.0fs", err, attempt, wait)
+                await self._sleep(wait)
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    async def _once(
+        self,
+        system: str,
+        history: Sequence[Message],
+        tools: Sequence[ToolSpec],
+        allow_tools: bool,
+        only: Sequence[str] | None,
+    ) -> ModelTurn:
+        if only:
+            mode: dict[str, Any] = {"mode": "ANY", "allowedFunctionNames": list(only)}
+        else:
+            mode = {"mode": "AUTO" if allow_tools else "NONE"}
         body = {
             "systemInstruction": {"parts": [{"text": system}]},
             "contents": [_content(m) for m in history],
@@ -94,7 +163,7 @@ class GeminiToolLLM:
                 }
             ],
             # NONE keeps the declarations (the history refers to them) but forbids new calls.
-            "toolConfig": {"functionCallingConfig": {"mode": "AUTO" if allow_tools else "NONE"}},
+            "toolConfig": {"functionCallingConfig": mode},
             "generationConfig": {"temperature": 0.2, "maxOutputTokens": 4096},
         }
         try:
@@ -102,14 +171,13 @@ class GeminiToolLLM:
                 f"{_BASE}/{self._model}:generateContent", json=body, headers=self._headers
             )
         except httpx.HTTPError as err:
-            raise LLMUnavailable(f"Gemini unreachable: {type(err).__name__}") from err
-        if response.status_code == 429:
-            retry = response.headers.get("retry-after")
             raise LLMUnavailable(
-                "Gemini quota reached", int(retry) if retry and retry.isdigit() else 60
-            )
+                f"Gemini unreachable: {type(err).__name__}", transient=True
+            ) from err
+        if response.status_code == 429:
+            raise LLMUnavailable("Gemini quota reached", _retry_after(response), transient=True)
         if response.status_code >= 500:
-            raise LLMUnavailable(f"Gemini error {response.status_code}")
+            raise LLMUnavailable(f"Gemini error {response.status_code}", transient=True)
         if response.status_code >= 400:
             # Our request was wrong (schema, history): surface Google's message.
             raise ValueError(

@@ -26,10 +26,11 @@ from opsagent.domain import (
     ToolCall,
     ToolOutcome,
     ToolResults,
+    ToolSpec,
     UserText,
 )
 from opsagent.ports import LLMUnavailable, ToolBox, ToolLLM
-from opsagent.prompt import FINISH_NOW, PROPOSE_ACTION, SYSTEM_PROMPT, task
+from opsagent.prompt import FINISH_NOW, PROPOSE_ACTION, PROPOSE_NOW, SYSTEM_PROMPT, task
 
 SERVICES = ("auth-service", "payment-gateway", "order-api")
 
@@ -64,6 +65,7 @@ class Agent:
                 history.append(turn)
                 if not turn.calls:
                     run.report = turn.text.strip()
+                    await self._ensure_proposal(history, tools, run)
                     return run
                 outcomes: list[ToolOutcome] = []
                 for call in turn.calls:
@@ -75,7 +77,10 @@ class Agent:
                     run.steps.append(outcome)
                 history.append(ToolResults(outcomes))
 
-            # Out of steps: one last turn with tools switched off.
+            # Out of steps: record a decision, then one last turn with tools off.
+            # (Switching tools off straight away made a proposal impossible:
+            # found by the live eval, where long investigations proposed nothing.)
+            await self._ensure_proposal(history, tools, run)
             history.append(UserText(FINISH_NOW))
             turn = await self._llm.next_turn(SYSTEM_PROMPT, history, tools, allow_tools=False)
             run.model_calls += 1
@@ -86,6 +91,31 @@ class Agent:
             run.stop_reason = "llm_unavailable"
             run.report = run.report or f"Investigation stopped: the model is unavailable ({err})."
         return run
+
+    async def _ensure_proposal(
+        self, history: list[Message], tools: list[ToolSpec], run: Investigation
+    ) -> None:
+        """Every investigation ends with a decision a human can approve
+        (no_action counts). If the model hasn't proposed, it must now: one
+        turn where propose_action is the only tool it may call."""
+        if run.proposals:
+            return
+        history.append(UserText(PROPOSE_NOW))
+        turn = await self._llm.next_turn(
+            SYSTEM_PROMPT, history, tools, allow_tools=True, only=[PROPOSE_ACTION.name]
+        )
+        run.model_calls += 1
+        run.usage += turn.usage
+        history.append(turn)
+        outcomes = [
+            self._propose(call, run)
+            if call.name == PROPOSE_ACTION.name
+            else ToolOutcome(call, False, "Only propose_action is allowed now.")
+            for call in turn.calls
+        ]
+        run.steps.extend(outcomes)
+        if outcomes:
+            history.append(ToolResults(outcomes))
 
     async def _run(
         self, call: ToolCall, allowed: set[str], run: Investigation, over_budget: bool

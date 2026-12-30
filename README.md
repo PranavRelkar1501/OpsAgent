@@ -39,7 +39,16 @@ MCP server and graded with deterministic checks
 ```bash
 PYTHONPATH=src python -m evals.run          # scripted model: checks the harness (runs in CI)
 PYTHONPATH=src python -m evals.run --live   # Gemini: checks the agent's judgement
+PYTHONPATH=src python -m evals.run --live --model gemini-flash-lite-latest --repeat 2
 ```
+
+**Live results so far** ([ADR 0006](docs/adr/0006-live-evals-on-the-free-tier.md)):
+the right decision in **5/5** answered runs across two Gemini models; **3/5**
+also stayed within the step budget (the false alarm takes too many steps).
+The first live runs found two bugs the scripted model never could: a
+step-limited investigation couldn't propose anything, and the adapter didn't
+retry or read Google's quota delay. The free tier allows 20 requests per
+model per day, so results build up over several days.
 
 ## Run it
 

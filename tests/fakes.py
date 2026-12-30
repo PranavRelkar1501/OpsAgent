@@ -28,11 +28,18 @@ class ScriptedLLM:
     def __init__(self, turns: list[ModelTurn | LLMUnavailable]) -> None:
         self.turns = list(turns)
         self.seen: list[tuple[list[Message], list[str], bool]] = []
+        self.only: list[list[str] | None] = []  # forced tool choice per turn
 
     async def next_turn(
-        self, system: str, history: Sequence[Message], tools: Sequence[ToolSpec], allow_tools: bool
+        self,
+        system: str,
+        history: Sequence[Message],
+        tools: Sequence[ToolSpec],
+        allow_tools: bool,
+        only: Sequence[str] | None = None,
     ) -> ModelTurn:
         self.seen.append((list(history), [t.name for t in tools], allow_tools))
+        self.only.append(list(only) if only else None)
         turn = self.turns.pop(0)
         if isinstance(turn, LLMUnavailable):
             raise turn
@@ -41,6 +48,11 @@ class ScriptedLLM:
 
 def turn(*calls: ToolCall, text: str = "") -> ModelTurn:
     return ModelTurn(text=text, calls=list(calls), usage=Usage(100, 20))
+
+
+def no_action() -> ModelTurn:
+    """The answer to the forced "record your recommendation" turn."""
+    return turn(call("propose_action", action="no_action", service="order-api", reason="ok"))
 
 
 class FakeToolBox:

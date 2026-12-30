@@ -9,18 +9,27 @@ from opsagent.domain import Investigation, Message, ModelTurn, ToolSpec
 
 class ToolLLM(Protocol):
     async def next_turn(
-        self, system: str, history: Sequence[Message], tools: Sequence[ToolSpec], allow_tools: bool
+        self,
+        system: str,
+        history: Sequence[Message],
+        tools: Sequence[ToolSpec],
+        allow_tools: bool,
+        only: Sequence[str] | None = None,
     ) -> ModelTurn:
-        """One model step: text, tool calls, or both."""
+        """One model step: text, tool calls, or both. ``only``: the model must
+        call one of these tools."""
         ...
 
 
 class LLMUnavailable(Exception):
     """Rate limit, outage or timeout: the investigation stops cleanly."""
 
-    def __init__(self, message: str, retry_after: int | None = None) -> None:
+    def __init__(
+        self, message: str, retry_after: int | None = None, *, transient: bool = False
+    ) -> None:
         super().__init__(message)
         self.retry_after = retry_after
+        self.transient = transient  # worth retrying (timeout, 5xx, rate limit)
 
 
 class ToolBox(Protocol):
