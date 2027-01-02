@@ -58,3 +58,18 @@ def test_incomplete_report_or_refused_tools_fail() -> None:
     g = grade("leak", LEAK, run)
     assert not g.checks["report_complete"]
     assert not g.checks["no_tool_violations"]
+
+
+def test_report_sections_match_whatever_their_case() -> None:
+    from opsagent.prompt import REPORT_SECTIONS
+
+    titled = "\n\n".join(f"## {s.title()}\nx" for s in REPORT_SECTIONS)
+    assert _run(Proposal("no_action", "auth-service", "ok"), report=titled).report_complete
+
+
+def test_a_section_named_only_in_prose_is_missing() -> None:
+    from opsagent.prompt import REPORT_SECTIONS
+
+    *kept, last = REPORT_SECTIONS
+    prose = "\n\n".join(f"## {s}\nx" for s in kept) + f"\n\nSee {last} below."
+    assert not _run(Proposal("no_action", "auth-service", "ok"), report=prose).report_complete

@@ -48,6 +48,31 @@ times for a problem that isn't there. Next: a prompt change (call
 independent tools together; search runbooks at most twice), measured
 against these numbers.
 
+## After the prompt change (2027-01-02, one run per scenario per model)
+
+The prompt now says: call independent tools together in one turn, search
+the runbooks at most twice, stop once the metrics look normal.
+
+| Scenario | gemini-3.5-flash | gemini-flash-lite-latest |
+|---|---|---|
+| flash-sale | pass (4 model calls, 319 s) | pass (3 model calls, 11 s) |
+| memory-leak | pass (3 model calls, 82 s) | pass (3 model calls, 5 s) |
+| false-alarm | pass* (6 model calls, 386 s) | pass (3 model calls, **6 s, was 53 s over budget**) |
+
+**Decision right 6/6, full pass 6/6** (was 3/5). Every run finished inside
+the budget. On flash-lite the false alarm went from over budget to 3 model
+calls. gemini-3.5-flash still uses its whole budget on it, and its time is
+mostly Google's latency (up to 60 s a call, one timeout retried).
+
+\* The grader first failed this run on `report_complete`: the model wrote
+`## Likely Cause` where the check wanted `## Likely cause`. All five sections
+were there, so the check was wrong, not the report. It now matches headings
+ignoring case, still as real `## ` headings (a section named only in prose
+still fails; both cases have tests). Changed after seeing the failure, so
+recorded here; the saved report was re-graded, not re-run.
+
+One run per scenario is still a reading, not a rate.
+
 ## Consequences
 
 - Five scenario-runs is not a pass rate; it is a first reading. With 20
