@@ -97,4 +97,11 @@ class Investigation:
     def report_complete(self) -> bool:
         from opsagent.prompt import REPORT_SECTIONS
 
-        return all(f"## {section}" in self.report for section in REPORT_SECTIONS)
+        # Each section must be a real "## " heading; case doesn't matter to a reader
+        # ("Likely Cause" is as complete as "Likely cause").
+        headings = {
+            line[3:].strip().casefold()
+            for line in self.report.splitlines()
+            if line.startswith("## ")
+        }
+        return all(section.casefold() in headings for section in REPORT_SECTIONS)
